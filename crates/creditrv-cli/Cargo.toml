@@ -1,0 +1,17 @@
+[package]
+name = "creditrv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+creditrv-core = { path = "../creditrv-core" }
+
+[[bin]]
+name = "creditrv"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"
