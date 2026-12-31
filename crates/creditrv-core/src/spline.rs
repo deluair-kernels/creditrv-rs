@@ -10,7 +10,7 @@ pub struct Cubic {
 fn integral(p: [f64; 4], x: f64) -> f64 {
     x * (p[0] + x * (p[1] / 2. + x * (p[2] / 3. + x * p[3] / 4.)))
 }
-fn value([a, b, c, d]: [f64; 4], x: f64) -> f64 {
+pub(crate) fn value([a, b, c, d]: [f64; 4], x: f64) -> f64 {
     a + x * (b + x * (c + x * d))
 }
 impl Cubic {
@@ -105,7 +105,7 @@ impl Curve {
 }
 
 // Cox-de Boor recurrence in the local power basis on one nonempty span.
-fn basis(k: &[f64], span: usize) -> [[f64; 4]; 4] {
+pub(crate) fn span_basis(k: &[f64], span: usize) -> [[f64; 4]; 4] {
     let mut p = [[0.; 4]; 4];
     p[3][0] = 1.;
     for degree in 1..=3 {
@@ -161,7 +161,7 @@ pub fn fit(kind: Kind, breaks: &[f64], lambda: &[f64], quotes: &[Quote]) -> Resu
     let mut polys = Vec::with_capacity(lambda.len());
     for (s, &penalty) in lambda.iter().enumerate() {
         check(penalty.is_finite() && penalty >= 0.)?;
-        let p = basis(&k, s + 3);
+        let p = span_basis(&k, s + 3);
         let h = breaks[s + 1] - breaks[s];
         // Exact integral of the product of two linear second derivatives.
         for i in 0..4 {
@@ -194,7 +194,7 @@ pub fn fit(kind: Kind, breaks: &[f64], lambda: &[f64], quotes: &[Quote]) -> Resu
             }
             if i == j {
                 if !positive(v) || v <= scale * 64. * f64::EPSILON {
-                    return Err("singular or ill-conditioned fit");
+                    return Smoother::new(breaks, lambda, quotes)?.unique(kind, quotes);
                 }
                 gram[i][0] = v.sqrt();
             } else {
@@ -274,7 +274,7 @@ pub fn fit_bonds(
         let pieces = (0..lambda.len())
             .map(|s| {
                 if (s..s + 4).contains(&i) {
-                    basis(&k, s + 3)[i - s]
+                    span_basis(&k, s + 3)[i - s]
                 } else {
                     [0.; 4]
                 }
@@ -285,21 +285,7 @@ pub fn fit_bonds(
             spline: Cubic::new(breaks.to_vec(), pieces)?,
         });
     }
-    let mut penalty = vec![0.; n * n];
-    for (s, &l) in lambda.iter().enumerate() {
-        check(l >= 0. && l.is_finite())?;
-        let h = breaks[s + 1] - breaks[s];
-        for i in s..s + 4 {
-            for j in s..s + 4 {
-                let p = functions[i].spline.pieces[s];
-                let q = functions[j].spline.pieces[s];
-                penalty[i * n + j] += l
-                    * h
-                    * ((2. * p[2] + 3. * h * p[3]) * (2. * q[2] + 3. * h * q[3])
-                        + 3. * h * h * p[3] * q[3]);
-            }
-        }
-    }
+    let penalty = curvature(breaks, lambda)?;
     let mut design = Vec::new();
     for bond in bonds {
         check(positive(bond.price) && positive(bond.weight) && !bond.flows.is_empty())?;
@@ -319,73 +305,49 @@ pub fn fit_bonds(
             }
         }
     }
-    let mut gram = vec![0.; n * n];
-    let mut step = vec![0.; n];
-    let mut jac = vec![0.; n];
+    // Solve the augmented least squares problem directly. Squaring the
+    // condition number via J'J can erase short-end sensitivities.
+    let m = bonds.len() + penalty.nrows();
+    let mut jac = nalgebra::DMatrix::zeros(m, n);
+    jac.rows_mut(bonds.len(), penalty.nrows())
+        .copy_from(&penalty);
+    let mut residual = nalgebra::DVector::zeros(m);
     let mut x = vec![0.; n];
     let mut trial = x.clone();
     let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(u, v)| u * v).sum::<f64>();
-    let mut evaluate = |x: &[f64], system: Option<(&mut [f64], &mut [f64])>| {
-        let mut system = system;
-        let mut loss = 0.;
-        for (i, row) in penalty.chunks_exact(n).enumerate() {
-            let g = dot(row, x);
-            loss += x[i] * g;
-            if let Some((a, b)) = &mut system {
-                a[i * n..(i + 1) * n].copy_from_slice(row);
-                b[i] = -g;
-            }
-        }
+    let evaluate = |x: &[f64],
+                    residual: &mut nalgebra::DVector<f64>,
+                    mut jac: Option<&mut nalgebra::DMatrix<f64>>| {
         let mut rows = design.chunks_exact(n + 1);
-        for bond in bonds {
-            jac.fill(0.);
-            let mut residual = -bond.price;
+        for (i, bond) in bonds.iter().enumerate() {
+            let w = bond.weight.sqrt();
+            residual[i] = -bond.price;
+            if let Some(j) = &mut jac {
+                j.row_mut(i).fill(0.);
+            }
             for row in rows.by_ref().take(bond.flows.len()) {
                 let pv = row[0] * (-dot(&row[1..], x)).exp();
-                residual += pv;
-                if system.is_some() {
-                    for (j, e) in jac.iter_mut().zip(&row[1..]) {
-                        *j -= pv * e;
+                residual[i] += pv;
+                if let Some(j) = &mut jac {
+                    for k in 0..n {
+                        j[(i, k)] -= w * pv * row[k + 1];
                     }
                 }
             }
-            loss += bond.weight * residual * residual;
-            if let Some((a, b)) = &mut system {
-                for i in 0..n {
-                    let w = bond.weight * jac[i];
-                    b[i] -= w * residual;
-                    for j in 0..=i {
-                        a[i * n + j] += w * jac[j];
-                    }
-                }
-            }
+            residual[i] *= w;
         }
-        loss
+        for (i, row) in penalty.row_iter().enumerate() {
+            residual[bonds.len() + i] = row.iter().zip(x).map(|(a, b)| a * b).sum();
+        }
+        residual.norm_squared()
     };
     for _ in 0..80 {
-        let loss = finite(evaluate(&x, Some((&mut gram, &mut step))))?;
-        for i in 0..n {
-            let scale = gram[i * n + i];
-            for j in 0..=i {
-                let v = gram[i * n + j] - dot(&gram[i * n..i * n + j], &gram[j * n..j * n + j]);
-                if i == j {
-                    if !positive(v) || v <= scale * 64. * f64::EPSILON {
-                        return Err("singular bond fit");
-                    }
-                    gram[i * n + i] = v.sqrt();
-                } else {
-                    gram[i * n + j] = v / gram[j * n + j];
-                    step[i] -= gram[i * n + j] * step[j];
-                }
-            }
-            step[i] /= gram[i * n + i];
+        let loss = finite(evaluate(&x, &mut residual, Some(&mut jac)))?;
+        let (inv, rank, _) = inverse(jac.clone())?;
+        if rank < n {
+            return Err("singular bond fit");
         }
-        for i in (0..n).rev() {
-            for j in i + 1..n {
-                step[i] -= gram[j * n + i] * step[j];
-            }
-            step[i] /= gram[i * n + i];
-        }
+        let step = -(inv * &residual);
         if step.iter().all(|v| v.abs() < 1e-11) {
             let mut pieces = vec![[0.; 4]; lambda.len()];
             for (f, w) in functions.iter().zip(x) {
@@ -405,7 +367,7 @@ pub fn fit_bonds(
             for i in 0..n {
                 trial[i] = x[i] + alpha * step[i];
             }
-            if evaluate(&trial, None) < loss {
+            if evaluate(&trial, &mut residual, None) <= loss {
                 break;
             }
             alpha *= 0.5;

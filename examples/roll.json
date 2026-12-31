@@ -1,0 +1,22 @@
+{
+  "type": "roll",
+  "forwards": [[1.0, 0.0]],
+  "old": {
+    "premiums": [[0.5, 0.5]],
+    "coupon": 0.01,
+    "market": 0.015,
+    "names": [
+      {"weight": 0.8, "recovery": 0.4, "credit": {"cds": [[0.5, 0.012, 0.0]]}}
+    ]
+  },
+  "new": {
+    "premiums": [[0.5, 0.5], [1.0, 0.5]],
+    "coupon": 0.01,
+    "market": 0.025,
+    "annuity": 0.98,
+    "names": [
+      {"weight": 0.5, "recovery": 0.4, "credit": {"cds": [[1.0, 0.012, 0.0]]}},
+      {"weight": 0.5, "recovery": 0.2, "credit": {"cds": [[1.0, 0.04, 0.0]]}}
+    ]
+  }
+}

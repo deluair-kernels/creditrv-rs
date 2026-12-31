@@ -193,3 +193,179 @@ fn survival_and_market_upfront_roundtrip() {
     close(a.market, b.market);
     close(roll(a, b).market_cost, 0.);
 }
+
+#[test]
+fn inference_singletons_and_gcv() {
+    let q: Vec<_> = (0..12)
+        .map(|i| Quote {
+            t: i as f64,
+            weight: 1. + (i % 3) as f64,
+            rate: 0.04 + (i as f64).cos() * 0.002,
+        })
+        .collect();
+    let edges = [0., 3., 6., 11.];
+    let lambda = [0.1, 0.5, 1.];
+    let (_, d) = select_gcv(Kind::Zero, &edges, &lambda, &q, &[0.1, 1., 10.]).unwrap();
+    assert_eq!(d.rank, 6);
+    assert!((2.0..6.).contains(&d.effective_df));
+    for scale in [0.1, 1., 10.] {
+        let single = Smoother::new(&edges, &lambda.map(|l| l * scale), &q)
+            .unwrap()
+            .diagnose(Kind::Zero, &q)
+            .unwrap();
+        assert!(single.gcv.unwrap() >= d.gcv.unwrap());
+    }
+    let ids: Vec<_> = (0..12).collect();
+    for (simple, other, factor) in [
+        (Errors::HC0, Errors::Hac(0), 1.),
+        (Errors::HC1, Errors::Cluster(&ids, Correction::One), 1.),
+        (Errors::HC2, Errors::Cluster(&ids, Correction::Two), 1.),
+        (
+            Errors::HC3,
+            Errors::Cluster(&ids, Correction::Three),
+            (11. / 12f64).sqrt(),
+        ),
+    ] {
+        for (x, y) in d
+            .standard_errors(simple)
+            .unwrap()
+            .iter()
+            .zip(d.standard_errors(other).unwrap())
+        {
+            close(x * factor, y);
+        }
+    }
+    let pairs: Vec<_> = ids.iter().map(|i| i / 2).collect();
+    for version in [Correction::One, Correction::Two, Correction::Three] {
+        assert!(
+            d.standard_errors(Errors::Cluster(&pairs, version))
+                .unwrap()
+                .iter()
+                .all(|&v| v > 0.)
+        );
+    }
+    assert!(d.standard_errors(Errors::Hac(12)).is_err());
+    assert!(
+        d.standard_errors(Errors::Hac(3))
+            .unwrap()
+            .iter()
+            .all(|&v| v > 0.)
+    );
+    let wild = || {
+        d.standard_errors(Errors::Wild {
+            draws: 4096,
+            seed: 88,
+        })
+        .unwrap()
+    };
+    assert_eq!(wild(), wild());
+    for (x, y) in wild().iter().zip(d.standard_errors(Errors::HC0).unwrap()) {
+        assert!((x / y - 1.).abs() < 0.08);
+    }
+}
+
+#[test]
+fn reduced_rank_and_saturation() {
+    let q = [0., 1., 2., 3.].map(|t| Quote {
+        t,
+        rate: 0.03 * t,
+        weight: 1.,
+    });
+    let smoother = Smoother::new(&[0., 3.], &[0.], &q).unwrap();
+    let d = smoother.diagnose(Kind::Zero, &q).unwrap();
+    assert_eq!(d.rank, 4);
+    assert!(d.gcv.is_none());
+    assert!(d.standard_errors(Errors::HC3).is_err());
+    let mut changed = q;
+    changed[0].weight = 0.1;
+    assert!(smoother.curve(Kind::Zero, &changed).is_err());
+    let duplicate = [q[1]; 3];
+    let op = Smoother::new(&[0., 3.], &[1.], &duplicate).unwrap();
+    assert_eq!(op.rank, 3);
+    close(
+        op.curve(Kind::Zero, &duplicate).unwrap().zero(1.).unwrap(),
+        0.03,
+    );
+}
+
+#[test]
+fn discounted_par_and_scores_across_tile_boundary() {
+    let m = 67;
+    let mut d = vec![0.95; m];
+    d.extend(vec![0.90; m]);
+    let mut out = vec![0.; 6 * m];
+    ParLadder::new(&d, m).unwrap().evaluate(&mut out).unwrap();
+    let par = 0.10 / 1.85;
+    for i in [0, 63, 64, 66] {
+        close(out[m + i], par);
+        close(out[3 * m + i], par * 0.95 + (1. + par) * 1.8);
+        close(out[5 * m + i], par * 0.95 + (1. + par) * 3.6);
+    }
+    let mut w = vec![1.; 2 * m];
+    w[m..].fill(4.);
+    let y = vec![0.; 2 * m];
+    ResidualPanel::new(&d, &y, &w, m)
+        .unwrap()
+        .scores(&mut out[..2 * m])
+        .unwrap();
+    for i in 0..m {
+        close(out[i], 2.);
+        close(out[i + m], -0.5);
+    }
+    assert!(
+        ResidualPanel::new(&d, &d, &w, m)
+            .unwrap()
+            .scores(&mut out[..2 * m])
+            .is_err()
+    );
+    assert!(ParLadder::new(&[f64::INFINITY], 1).is_err());
+}
+
+#[test]
+fn nested_bootstrap_and_attribution() {
+    let r = Steps::new(&[(0.35, -0.01), (2., 0.05)]).unwrap();
+    let h = Steps::new(&[(1., 0.012), (2., 0.074)]).unwrap();
+    let n = Name {
+        hazard: h,
+        recovery: 0.4,
+    };
+    let p = [(0.3, 0.3), (1., 0.7), (1.5, 0.5), (2., 0.5)];
+    let s = n.cds(r, &p[..2], 0.).unwrap().par();
+    let u = n.cds(r, &p, 0.).unwrap().upfront(0.05);
+    let cal = bootstrap_cds(r, 0.4, &p, &[(1., s, 0.), (2., 0.05, u)]).unwrap();
+    close(cal[0].1, 0.012);
+    close(cal[1].1, 0.074);
+    assert!(bootstrap_cds(r, 0.4, &p, &[(0.2, s, 0.)]).is_err());
+    assert!(bootstrap_cds(r, 0.4, &p, &[(1., s, 0.), (2., 0., 0.)]).is_err());
+    let names = [(0.4, n), (0.5, Name { recovery: 0.2, ..n })];
+    let idx = index(r, &p, &names, 0.05, Market::Spread(0.03)).unwrap();
+    let attr = contributions(r, &p, &names, 0.05).unwrap();
+    close(attr.iter().map(|x| x.spread_weight).sum(), 1.);
+    close(attr.iter().map(|x| x.upfront).sum(), idx.fair_upfront);
+}
+
+#[test]
+fn distant_peers_and_singular_coupon_fit() {
+    let r = Steps::new(&[(10., 0.)]).unwrap();
+    let bucket = Bucket {
+        sector: 0,
+        rating: 0,
+        seniority: 0,
+    };
+    let peers = [Comparable {
+        bucket,
+        maturity: 8.,
+        z: 0.04,
+        weight: 1e-200,
+    }];
+    let flows = [(1., 1.)];
+    let mark = matrix(r, &flat(0.03), &flows, bucket, &peers, 0.001, 1.).unwrap();
+    close(mark.z, 0.04);
+    close(mark.effective_count, 1.);
+    let bonds = [0.95, 0.96].map(|price| BondQuote {
+        flows: &flows,
+        price,
+        weight: 1.,
+    });
+    assert!(fit_bonds(Kind::Zero, &[0., 1.], &[1.], &bonds, None).is_err());
+}

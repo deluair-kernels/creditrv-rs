@@ -163,10 +163,15 @@ impl Name<'_> {
     }
 }
 
-fn solve(mut lo: f64, mut hi: f64, price: f64, pv: impl Fn(f64) -> Result<f64>) -> Result<f64> {
+fn solve(
+    mut lo: f64,
+    mut hi: f64,
+    price: f64,
+    mut pv: impl FnMut(f64) -> Result<f64>,
+) -> Result<f64> {
     let mut left = pv(lo)? - price;
     let right = pv(hi)? - price;
-    let tol = 2e-13 * price.max(1.);
+    let tol = 2e-14 * price.abs().max(1.);
     if left.abs() <= tol {
         return Ok(lo);
     }
@@ -195,12 +200,13 @@ pub fn z_spread(r: Steps, flows: Schedule, price: f64) -> Result<f64> {
     let t = maturity(flows)?;
     check(positive(price))?;
     r.covers(t)?;
+    // Discount once, outside the root loop.
+    let cash = flows
+        .iter()
+        .map(|&(u, c)| Ok((u, finite(c * r.discount(u)?)?)))
+        .collect::<Result<Vec<_>>>()?;
     solve(-100. / t, 100., price, |s| {
-        let mut pv = 0.;
-        for &(u, c) in flows {
-            pv += c * r.discount(u)? * (-s * u).exp();
-        }
-        finite(pv)
+        finite(cash.iter().map(|&(u, c)| c * (-s * u).exp()).sum())
     })
 }
 
@@ -279,20 +285,7 @@ pub fn index(
     coupon: f64,
     quote: Market,
 ) -> Result<Index> {
-    check(coupon >= 0. && coupon.is_finite())?;
-    let mut legs = Legs {
-        protection: 0.,
-        annuity: 0.,
-    };
-    let mut factor = 0.;
-    for &(w, name) in names {
-        check(positive(w))?;
-        let l = name.cds(r, premiums, 0.)?;
-        legs.protection += w * l.protection;
-        legs.annuity += w * l.annuity;
-        factor += w;
-    }
-    check(positive(factor) && factor <= 1. + 1e-12 && positive(legs.annuity))?;
+    let (legs, factor) = aggregate(r, premiums, names, coupon, |_, _| {})?;
     let intrinsic = finite(legs.par())?;
     let (market, market_upfront) = match quote {
         Market::Spread(s) => (s, (s - coupon) * legs.annuity),
@@ -369,6 +362,7 @@ pub fn matrix(
     let t = maturity(flows)?;
     check(positive(tenor_scale) && positive(rating_scale))?;
     let (mut sum, mut sq, mut adj) = (0., 0., 0.);
+    let mut peak = f64::NEG_INFINITY;
     for p in peers {
         if p.bucket.sector != target.sector || p.bucket.seniority != target.seniority {
             continue;
@@ -376,7 +370,20 @@ pub fn matrix(
         check(positive(p.weight) && positive(p.maturity))?;
         let d = (p.maturity - t) / tenor_scale;
         let g = p.bucket.rating.abs_diff(target.rating) as f64 / rating_scale;
-        let w = p.weight * (-0.5 * (d * d + g * g)).exp();
+        // Online log-sum-exp keeps tiny but relatively important peers.
+        check(p.z.is_finite())?;
+        let log_w = p.weight.ln() - 0.5 * (d * d + g * g);
+        if !log_w.is_finite() {
+            continue;
+        }
+        if log_w > peak {
+            let scale = (peak - log_w).exp();
+            sum *= scale;
+            adj *= scale;
+            sq *= scale * scale;
+            peak = log_w;
+        }
+        let w = (log_w - peak).exp();
         sum += w;
         sq += w * w;
         adj += w * (p.z - spread.zero(p.maturity)?);
@@ -396,4 +403,97 @@ pub fn matrix(
         adjustment,
         effective_count: finite(sum * sum / sq)?,
     })
+}
+
+/// Piecewise constant intensities calibrated to nested CDS schedules.
+/// Each (maturity, running coupon, upfront) targets protection minus
+/// coupon times risky annuity. Set upfront to zero for a par spread.
+pub fn bootstrap_cds(
+    r: Steps,
+    recovery: f64,
+    premiums: Schedule,
+    quotes: &[(f64, f64, f64)],
+) -> Result<Vec<(f64, f64)>> {
+    maturity(premiums)?;
+    check(!quotes.is_empty() && (0.0..1.0).contains(&recovery))?;
+    let mut rows = Vec::with_capacity(quotes.len());
+    let mut prev = 0.;
+    for &(t, c, u) in quotes {
+        check(positive(t - prev) && c.is_finite() && c >= 0. && u.is_finite())?;
+        let m = premiums.partition_point(|&(end, _)| end <= t);
+        check(m > 0 && premiums[m - 1].0 == t)?;
+        rows.push((t, 0.));
+        let h = solve(0., 100., u, |x| {
+            rows.last_mut().unwrap().1 = x;
+            let name = Name {
+                hazard: Steps::new(&rows)?,
+                recovery,
+            };
+            finite(name.cds(r, &premiums[..m], 0.)?.upfront(c))
+        })?;
+        rows.last_mut().unwrap().1 = h;
+        prev = t;
+    }
+    Ok(rows)
+}
+
+#[derive(Debug)]
+pub struct Contribution {
+    pub weight: f64,
+    pub protection: f64,
+    pub annuity: f64,
+    pub upfront: f64,
+    /// Derivative of index spread with respect to the name's par spread
+    /// holding risky annuities constant.
+    pub spread_weight: f64,
+}
+
+/// Ordered attribution per original notional. The spread weights sum to one.
+pub fn contributions(
+    r: Steps,
+    premiums: Schedule,
+    names: &[(f64, Name)],
+    coupon: f64,
+) -> Result<Vec<Contribution>> {
+    let mut out = Vec::with_capacity(names.len());
+    let total = aggregate(r, premiums, names, coupon, |w, l| {
+        out.push(Contribution {
+            weight: w,
+            protection: w * l.protection,
+            annuity: w * l.annuity,
+            upfront: w * l.upfront(coupon),
+            spread_weight: 0.,
+        });
+    })?
+    .0;
+    for entry in &mut out {
+        entry.spread_weight = entry.annuity / total.annuity;
+    }
+    Ok(out)
+}
+
+fn aggregate(
+    r: Steps,
+    premiums: Schedule,
+    names: &[(f64, Name)],
+    coupon: f64,
+    mut visit: impl FnMut(f64, Legs),
+) -> Result<(Legs, f64)> {
+    check(coupon >= 0. && coupon.is_finite())?;
+    let mut legs = Legs {
+        protection: 0.,
+        annuity: 0.,
+    };
+    let mut factor = 0.;
+    for &(w, name) in names {
+        check(positive(w))?;
+        let l = name.cds(r, premiums, 0.)?;
+        visit(w, l);
+        legs.protection += w * l.protection;
+        legs.annuity += w * l.annuity;
+        factor += w;
+    }
+    check(positive(factor) && factor <= 1. + 1e-12 && positive(legs.annuity))?;
+    finite(legs.upfront(coupon))?;
+    Ok((legs, factor))
 }
